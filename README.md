@@ -25,9 +25,20 @@ Qwen 3.8 27B is a hybrid model with:
 The quantization process must account for this structure:
 
 ### Sensitivity Exclusions (kept in BF16)
-- `lm_head` — output projection (avoid perplexity loss)
-- `visual` — vision encoder tower (avoid multimodal degradation)
-- `mtp` — multi-token prediction heads (preserve speculative decoding accuracy)
+
+The recipe ignores the following module patterns from W4A16 quantization to
+prevent quality collapse. Each exclusion addresses a specific failure mode
+in Qwen 3.8 27B's hybrid architecture:
+
+| Pattern | Purpose |
+|---|---|
+| `re:.*linear_attn.*` | Gated DeltaNet projections — quantization noise accumulates across recurrent state steps, breaking long-context retention |
+| `re:.*in_proj.*` | DeltaNet sub-projections (in_proj_qkv/z/b/a, out_proj) — same recurrent-state noise issue |
+| `re:.*visual.*` | Vision encoder tower — spatial patch embeddings degrade into OCR hallucination under 4-bit |
+| `re:.*merger.*` | Vision merger (cross-modal projection) — same multimodal degradation |
+| `re:.*mtp.*` | Multi-Token Prediction heads — speculative decoding requires tight logit alignment with base model |
+| `re:.*embed_tokens.*` | Input embeddings — preserves input semantic separation and vocabulary distributions |
+| `lm_head` | Output projection — preserves vocabulary logit distributions |
 
 ### Static FP8 KV Cache
 - Per-tensor scaling factors baked into the checkpoint
@@ -71,12 +82,13 @@ pip install -r requirements.txt
 ### 2. Run quantization
 
 ```bash
-# Standard run: 512 calibration samples × 2048 tokens, 4 GPUs
-python quantize.py \\
-    --model-id Qwen/Qwen3.8-27B \\
-    --output-dir ./output \\
-    --num-samples 512 \\
-    --seq-len 2048 \\
+# Standard run: 512 calibration samples × 4096 tokens (40% reasoning / 30% code / 30% dialogue), 4 GPUs
+# Recipe applies W4A16 Marlin quantization with FP8 KV-cache and BF16 DeltaNet exclusions
+python quantize.py \
+    --model-id Qwen/Qwen3.8-27B \
+    --output-dir ./output \
+    --num-samples 512 \
+    --seq-len 4096 \
     --batch-size 4
 ```
 
@@ -172,11 +184,17 @@ recipe = [
 We use `HuggingFaceH4/ultrachat_200k` with Qwen3.8's native chat template:
 
 ```python
-from datasets import load_dataset
+from datasets import load_dataset, concatenate_datasets
 from transformers import AutoTokenizer
 
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.8-27B")
-ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft[:512]")
+
+# 40% reasoning / 30% code / 30% dialogue per Gemini calibration protocol
+# (covers CoT activation outliers, code/AST syntax, and tool-use)
+reasoning_ds = load_dataset("bespokelabs/Bespoke-Stratos-17k", split="train[:205]")  # 40% of 512
+code_ds = load_dataset("iamtarun/python_code_instructions_18k_alpaca", split="train[:154]")  # 30%
+dialogue_ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft[:153]")  # 30%
+ds = concatenate_datasets([reasoning_ds, code_ds, dialogue_ds])
 
 def preprocess(example):
     text = tokenizer.apply_chat_template(
@@ -189,11 +207,13 @@ def preprocess(example):
 ds = ds.map(preprocess, num_proc=4)
 ```
 
-**Why ultrachat_200k?**
-- Multi-turn chat distribution matches serving-time distribution
-- 200k samples is enough for high-quality calibration
-- 512 samples × 2048 tokens is the standard for 27B models
+**Why a 40/30/30 mix (per Gemini calibration protocol)?**
+- **40% reasoning (Bespoke-Stratos-17k / orca-math / lima)** — covers deep chain-of-thought `<think>` activation outliers that vanilla chat datasets miss
+- **30% code (python_code_instructions / the-stack-smol)** — preserves indentation, JSON schema, and bracket sensitivity
+- **30% dialogue (ultrachat_200k)** — covers tool-calling and multi-turn serving-time distribution
+- 512 samples × 4096 tokens is the calibration budget for 27B hybrid models
 - Qwen3.8's chat template preserves `<|im_start|>` / `<|im_end|>` boundaries
+- `dampening_frac=0.05` + `offload_hessians=True` (set in `get_recipe()`) prevent activation-outlier clipping during math/code bursts
 
 ## Performance Benchmarks (validated on 2× RTX 3090, TP=2)
 
